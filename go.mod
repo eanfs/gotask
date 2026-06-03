@@ -1,3 +1,3 @@
-module github.com/langhuihui/gotask
+module github.com/eanfs/gotask
 
 go 1.23

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	task "github.com/langhuihui/gotask"
+	task "github.com/eanfs/gotask"
 )
 
 // TestTaskFactory Test task factory (based on monibuca pattern)

@@ -15,7 +15,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/langhuihui/gotask/util"
+	"github.com/eanfs/gotask/util"
 )
 
 const TraceLevel = slog.Level(-8)

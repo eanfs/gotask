@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/langhuihui/gotask/util"
+	"github.com/eanfs/gotask/util"
 )
 
 var idG sync.Mutex
