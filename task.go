@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -33,7 +34,55 @@ var (
 	ErrPanic           = errors.New("panic")
 	ErrTooManyChildren = errors.New("too many children in job")
 	ErrDisposed        = errors.New("disposed")
+
+	// ErrCallTimeout 表示 Job.CallContext 在等待事件循环执行回调时超时。
+	// 回调可能稍后仍会执行,调用方应把返回错误视为"未确认",操作需保持幂等。
+	ErrCallTimeout = errors.New("event loop call timeout")
+	// ErrCallAborted 表示等待回调期间所属 Job 已停止,回调未得到确认。
+	ErrCallAborted = errors.New("event loop call aborted")
+	// ErrWaitStartedTimeout 表示 Task.stop 等待 Start 完成超时(避免事件循环自等待)。
+	ErrWaitStartedTimeout = errors.New("wait started timeout")
 )
+
+// 事件循环相关超时用原子变量保存:任务在后台 goroutine 中读取,调用方
+// (含测试)可能随时调整。读写分别经 Get/Set 完成,避免 data race。
+var (
+	defaultCallTimeout     atomic.Int64
+	stopWaitStartedTimeout atomic.Int64
+)
+
+func init() {
+	defaultCallTimeout.Store(int64(5 * time.Second))
+	stopWaitStartedTimeout.Store(int64(2 * time.Second))
+}
+
+// DefaultCallTimeout 返回 Job.CallContext/Call 等待事件循环执行回调的默认上限。
+// 调用方自己的 deadline 更短时以调用方为准;回调超时后可能仍会执行。
+func DefaultCallTimeout() time.Duration {
+	return time.Duration(defaultCallTimeout.Load())
+}
+
+// SetDefaultCallTimeout 设置默认回调等待上限,仅影响之后的调用。d<=0 时忽略。
+func SetDefaultCallTimeout(d time.Duration) {
+	if d > 0 {
+		defaultCallTimeout.Store(int64(d))
+	}
+}
+
+// StopWaitStartedTimeout 返回 Task.stop 等待 Start() 返回的上限。超时说明 Start
+// 可能被同一个事件循环阻塞,继续无界等待会造成自死锁,因此记录错误并跳过
+// closeOnStop 清理。
+func StopWaitStartedTimeout() time.Duration {
+	return time.Duration(stopWaitStartedTimeout.Load())
+}
+
+// SetStopWaitStartedTimeout 设置停止时等待 Start 完成的上限,仅影响之后的停止。
+// d<=0 时忽略。
+func SetStopWaitStartedTimeout(d time.Duration) {
+	if d > 0 {
+		stopWaitStartedTimeout.Store(int64(d))
+	}
+}
 
 const (
 	TASK_STATE_INIT TaskState = iota
@@ -134,11 +183,13 @@ type (
 		resources                                  []any
 		stopOnce                                   sync.Once
 		description                                sync.Map
-		startup, shutdown                          *util.Promise
-		parent                                     *Job
-		parentCtx                                  context.Context
-		state                                      TaskState
-		level                                      byte
+		// startup/shutdown 用原子指针保存:reset() 会在重启时整体替换它们,
+		// 其他 goroutine 的 WaitStarted/Stop 若直接读字段会与替换竞争。
+		startup, shutdown atomic.Pointer[util.Promise]
+		parent            *Job
+		parentCtx         context.Context
+		state             TaskState
+		level             byte
 	}
 )
 
@@ -208,10 +259,10 @@ func (task *Task) getKey() any {
 }
 
 func (task *Task) WaitStarted() error {
-	if task.startup == nil {
-		return nil
+	if startup := task.startup.Load(); startup != nil {
+		return startup.Await()
 	}
-	return task.startup.Await()
+	return nil
 }
 
 func (task *Task) WaitStopped() (err error) {
@@ -219,7 +270,30 @@ func (task *Task) WaitStopped() (err error) {
 	if err != nil {
 		return err
 	}
-	return task.shutdown.Await()
+	if shutdown := task.shutdown.Load(); shutdown != nil {
+		return shutdown.Await()
+	}
+	return nil
+}
+
+// waitStartedBounded 等待 Start() 完成,最多等 timeout。
+// 返回 nil 表示已启动;返回 Start 的拒绝原因表示启动失败;返回
+// ErrWaitStartedTimeout 表示超时(Start 可能仍被事件循环阻塞)。
+func (task *Task) waitStartedBounded(timeout time.Duration) error {
+	startup := task.startup.Load()
+	if startup == nil {
+		return nil
+	}
+	select {
+	case <-startup.Done():
+		err := context.Cause(startup)
+		if errors.Is(err, util.ErrResolve) {
+			return nil
+		}
+		return err
+	case <-time.After(timeout):
+		return ErrWaitStartedTimeout
+	}
 }
 
 func (task *Task) Trace(msg string, fields ...any) {
@@ -257,7 +331,7 @@ func (task *Task) Stop(err error) {
 	task.stopOnce.Do(func() {
 		if task.CancelCauseFunc != nil {
 			msg := "task cancel context"
-			if task.startup != nil && task.startup.IsRejected() {
+			if startup := task.startup.Load(); startup != nil && startup.IsRejected() {
 				msg = "task start failed"
 			}
 			task.Debug(msg, "caller", fmt.Sprintf("%s:%d", strings.TrimPrefix(file, sourceFilePathPrefix), line), "reason", err, "elapsed", time.Since(task.StartTime), "taskId", task.ID, "taskType", task.GetTaskType(), "ownerType", task.GetOwnerType())
@@ -268,7 +342,22 @@ func (task *Task) Stop(err error) {
 }
 
 func (task *Task) stop() {
-	task.WaitStarted() // wait for task to set closeOnStop
+	// 有界等待 Start 完成。Start 可能正被同一个事件循环阻塞(例如拉流任务在
+	// Start 里等待发布任务启动,而发布任务又要在该循环上 dispose),无界等待会
+	// 让循环自锁死。超时后跳过 closeOnStop:此时 Start 可能仍在追加资源,读写
+	// 该切片会产生竞争;这些资源由 dispose 的 resources 路径与上层回收兜底。
+	if waitTimeout := StopWaitStartedTimeout(); waitTimeout > 0 {
+		if err := task.waitStartedBounded(waitTimeout); errors.Is(err, ErrWaitStartedTimeout) {
+			task.Error("task stop: wait started timed out, skip closeOnStop",
+				"taskId", task.ID,
+				"taskType", task.GetTaskType(),
+				"ownerType", task.GetOwnerType(),
+				"timeout", waitTimeout,
+				"elapsed", time.Since(task.StartTime),
+				"reason", task.StopReason())
+			return
+		}
+	}
 	task.Debug("task stop", "taskId", task.ID, "ownerType", task.GetOwnerType(), "closeOnStop", len(task.closeOnStop))
 	for _, resource := range task.closeOnStop {
 		switch v := resource.(type) {
@@ -373,7 +462,9 @@ func (task *Task) start() bool {
 		}
 		if err == nil {
 			task.state = TASK_STATE_STARTED
-			task.startup.Fulfill(err)
+			if startup := task.startup.Load(); startup != nil {
+				startup.Fulfill(err)
+			}
 			for _, listener := range task.afterStartListeners {
 				if task.IsStopped() {
 					break
@@ -418,8 +509,8 @@ func (task *Task) start() bool {
 func (task *Task) reset() {
 	task.stopOnce = sync.Once{}
 	task.Context, task.CancelCauseFunc = context.WithCancelCause(task.parentCtx)
-	task.shutdown = util.NewPromise(context.Background())
-	task.startup = util.NewPromise(task.Context)
+	task.shutdown.Store(util.NewPromise(context.Background()))
+	task.startup.Store(util.NewPromise(task.Context))
 }
 
 func (task *Task) GetDescriptions() map[string]string {
@@ -489,7 +580,9 @@ func (task *Task) dispose() {
 	}
 	task.SetDescription("disposeProcess", "done")
 	task.state = TASK_STATE_DISPOSED
-	task.shutdown.Fulfill(reason)
+	if shutdown := task.shutdown.Load(); shutdown != nil {
+		shutdown.Fulfill(reason)
+	}
 }
 
 func (task *Task) ResetRetryCount() {
@@ -568,7 +661,9 @@ func (task *Task) RunTask(t ITask, opt ...any) (err error) {
 	mt.initContext(tt, opt...)
 	if mt.IsStopped() {
 		err = mt.StopReason()
-		task.startup.Reject(err)
+		if startup := task.startup.Load(); startup != nil {
+			startup.Reject(err)
+		}
 		return
 	}
 	task.OnStop(t)

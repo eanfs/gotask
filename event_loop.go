@@ -86,6 +86,12 @@ func (e *EventLoop) SetBufferSize(size int) {
 	}
 }
 
+// queueLen 返回事件循环输入队列的当前深度与容量,用于队列满/超时日志。
+func (e *EventLoop) queueLen() (depth, capacity int) {
+	ch := e.getInput()
+	return len(ch), cap(ch)
+}
+
 func (e *EventLoop) active(mt *Job) {
 	if mt.parent != nil {
 		mt.parent.eventLoop.active(mt.parent)
@@ -132,18 +138,18 @@ func (e *EventLoop) run(mt *Job) {
 		}
 		mt.Debug("event loop exit", "jobId", mt.GetTaskID(), "type", mt.GetOwnerType())
 		if !mt.handler.keepalive() {
-			if mt.blocked != nil {
-				mt.Stop(errors.Join(mt.blocked.StopReason(), ErrAutoStop))
+			if blocked := mt.getBlocked(); blocked != nil {
+				mt.Stop(errors.Join(blocked.StopReason(), ErrAutoStop))
 			} else {
 				mt.Stop(ErrAutoStop)
 			}
 		}
-		mt.blocked = nil
+		mt.setBlocked(nil)
 	}()
 
 	// Main event loop - only exit when no more events AND no children
 	for {
-		mt.blocked = nil
+		mt.setBlocked(nil)
 		if len(ch) == 0 && len(e.children) == 0 {
 			if e.running.CompareAndSwap(true, false) {
 				if len(ch) > 0 { // if add before running set to false
@@ -163,7 +169,8 @@ func (e *EventLoop) run(mt *Job) {
 					v.Stop(ErrTooManyChildren)
 					continue
 				}
-				if mt.blocked = v; v.start() {
+				mt.setBlocked(v)
+				if v.start() {
 					e.cases = append(e.cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(v.GetSignal())})
 					e.children = append(e.children, v)
 					mt.onChildStart(v)
@@ -174,8 +181,8 @@ func (e *EventLoop) run(mt *Job) {
 		} else {
 			taskIndex := chosen - eventLoopBaseCases
 			child := e.children[taskIndex]
-			mt.blocked = child
-			switch tt := mt.blocked.(type) {
+			mt.setBlocked(child)
+			switch tt := child.(type) {
 			case IChannelTask:
 				if tt.IsStopped() {
 					mt.onChildDispose(child)
